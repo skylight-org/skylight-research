@@ -17,7 +17,10 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import torch
 
 import inkling_fa as FA
-from inkling_ssa import SSAAttention, SSAContext, SSAFast, SSAFused, SSAFusedV3, SSAFusedV4, SSARow, SSASelector
+from inkling_ssa import (
+    NPAIR, WINDOW, SSAAttention, SSAContext, SSAFast, SSAFused, SSAFusedV3, SSAFusedV4,
+    SSAFusedV5, SSAFusedV6, SSARow, SSASelector,
+)
 
 FULL_VISITS = (5, 11, 17, 23, 29, 35, 41, 47)
 Q_CHUNK = 128
@@ -90,14 +93,19 @@ class Rows:
         self.state: Dict[Tuple[int, int], SSARow] = {}
         self.sel: Dict[Tuple[int, int], SSASelector] = {}
         if self.sparse:
+            # Build all 8 SSAContexts first while scratch VRAM is 0, then share scratch across visits!
             for v in FULL_VISITS:
                 self.ctx[v] = SSAContext(cache.layers[v].keys[self.sparse[0][0]], L0, iters=kmeans_iter,
                                          seed=seed + v)
+            shared_scratch: Dict[tuple, dict] = {}
+            cls = {"v6": SSAFusedV6, "v5": SSAFusedV5, "v4": SSAFusedV4, "v3": SSAFusedV3, "v2": SSAFused}.get(fast, SSAFast if fast else SSASelector)
+            for v in FULL_VISITS:
                 for b, m in self.sparse:
                     hf, sf = fracs[m]
                     self.state[(v, b)] = SSARow(self.ctx[v], b)
-                    cls = {"v4": SSAFusedV4, "v3": SSAFusedV3, "v2": SSAFused}.get(fast, SSAFast if fast else SSASelector)
-                    kw = {"max_q": Q_CHUNK} if fast else {}
+                    kw: Dict[str, Any] = {"max_q": Q_CHUNK} if fast else {}
+                    if issubclass(cls, SSAFusedV3):
+                        kw["shared"] = shared_scratch
                     self.sel[(v, b)] = cls(self.state[(v, b)], n_prompt + max_new, n_prompt, hf, sf, scaling,
                                            temperature, **kw)
         self.attn_dec = ({} if fast else
@@ -175,11 +183,13 @@ class Rows:
     def install(self) -> None:
         FA.STATE["row_hook"] = self.row_hook
         FA.STATE["decode_hook"] = self.decode_hook
+        FA.STATE["rows"] = self
 
     @staticmethod
     def uninstall() -> None:
         FA.STATE["row_hook"] = None
         FA.STATE["decode_hook"] = None
+        FA.STATE["rows"] = None
 
 
 class GraphedRowsDecode:
@@ -204,8 +214,39 @@ class GraphedRowsDecode:
         torch.cuda.synchronize()
         self.n_done = 1 + warmup
         self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph):
-            self._fwd()
+        self._bind_select_window()
+        try:
+            with torch.cuda.graph(self.graph):
+                self._fwd()
+        finally:
+            self._clear_select_window()
+
+    def _bind_select_window(self) -> None:
+        """Pin each SSA selector to the ni_act range this graph can actually reach.
+        pos advances by at most max_steps from start, so a 128-step graph captured
+        at the start of generation stays inside the 1-CTA kernel (ni_act<=6144)."""
+        rows = FA.STATE.get("rows")
+        if rows is None:
+            return
+        for sel in rows.sel.values():
+            if not isinstance(sel, SSAFusedV6):
+                continue
+            c = sel.ctx
+
+            def ni(pos: int, sel=sel, c=c) -> int:
+                return min(NPAIR + max(pos - c.A_end - WINDOW + 1, 0), sel.NI)
+
+            sel._select_lo = ni(self.start)
+            sel._select_hi = ni(self.start + self.max_steps)
+
+    def _clear_select_window(self) -> None:
+        rows = FA.STATE.get("rows")
+        if rows is None:
+            return
+        for sel in rows.sel.values():
+            if isinstance(sel, SSAFusedV6):
+                sel._select_hi = None
+                sel._select_lo = None
 
     def _fwd(self) -> None:
         logits = self.model(input_ids=self.ids, position_ids=self.pos, past_key_values=self.cache, use_cache=True,
