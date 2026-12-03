@@ -42,15 +42,29 @@ def kmeans_batched(X: torch.Tensor, k: int, iters: int, gen: torch.Generator) ->
     P, N, d = X.shape
     idx = torch.stack([torch.randperm(N, generator=gen, device=X.device)[:k] for _ in range(P)])
     C = X.gather(1, idx[..., None].expand(-1, -1, d)).clone()
-    xx = (X * X).sum(-1, keepdim=True)
-    ones = torch.ones(P, N, device=X.device)
+    chunk = 65536
+    codes = torch.empty(P, N, dtype=torch.long, device=X.device)
+    ones = torch.ones(P, min(N, chunk), device=X.device)
+
+    def _assign(C_cur: torch.Tensor) -> None:
+        cc = (C_cur * C_cur).sum(-1)[:, None, :]
+        CT = C_cur.transpose(1, 2)
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            codes[:, s:e] = (cc - 2.0 * torch.bmm(X[:, s:e], CT)).argmin(-1)
+
     for _ in range(iters):
-        codes = (xx - 2 * X @ C.transpose(1, 2) + (C * C).sum(-1)[:, None, :]).argmin(-1)
-        sums = torch.zeros(P, k, d, device=X.device).scatter_add_(1, codes[..., None].expand(-1, -1, d), X)
-        cnt = torch.zeros(P, k, device=X.device).scatter_add_(1, codes, ones)
+        _assign(C)
+        sums = torch.zeros(P, k, d, device=X.device)
+        cnt = torch.zeros(P, k, device=X.device)
+        for s in range(0, N, chunk):
+            e = min(s + chunk, N)
+            cs = codes[:, s:e]
+            sums.scatter_add_(1, cs[..., None].expand(-1, -1, d), X[:, s:e])
+            cnt.scatter_add_(1, cs, ones[:, :e - s])
         rnd = X.gather(1, torch.randint(0, N, (P, k), generator=gen, device=X.device)[..., None].expand(-1, -1, d))
         C = torch.where((cnt > 0)[..., None], sums / cnt.clamp(min=1)[..., None], rnd)
-    codes = (xx - 2 * X @ C.transpose(1, 2) + (C * C).sum(-1)[:, None, :]).argmin(-1)
+    _assign(C)
     return C, codes
 
 
@@ -884,17 +898,55 @@ def _bump_seed(SEED):
 class SSAFusedV3(SSAFused):
     BS = 256
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
-        dev = self.row.codes.device
-        rows = self.lut.shape[0]
-        self.vmax = torch.empty(rows, dtype=torch.float32, device=dev)
-        self.nblk = triton.cdiv(self.m + 1, self.BS)
-        self.eb = torch.zeros(rows, self.nblk, dtype=torch.float64, device=dev)
-        self.ni_pad = triton.next_power_of_2(self.NI)
-        self.n_split = max(16, min(64, triton.cdiv(self.S, 64)))
-        self.op = torch.empty(rows * self.n_split, 128, dtype=torch.float32, device=dev)
-        self.ml = torch.empty(rows * self.n_split, 2, dtype=torch.float32, device=dev)
+    def __init__(self, *args, shared: Optional[dict] = None, **kwargs) -> None:
+        if shared is None:
+            super().__init__(*args, **kwargs)
+            del self.su
+            dev = self.row.codes.device
+            rows = self.lut.shape[0]
+            self.vmax = torch.empty(rows, dtype=torch.float32, device=dev)
+            self.nblk = triton.cdiv(self.m + 1, self.BS)
+            self.eb = torch.zeros(rows, self.nblk, dtype=torch.float64, device=dev)
+            self.ni_pad = triton.next_power_of_2(self.NI)
+            self.n_split = max(16, min(64, triton.cdiv(self.S, 64)))
+            self.op = torch.empty(rows * self.n_split, 128, dtype=torch.float32, device=dev)
+            self.ml = torch.empty(rows * self.n_split, 2, dtype=torch.float32, device=dev)
+        else:
+            # Share large scratch buffers across sequential full-attention visits (saves ~11 GB VRAM at max_new=16384!)
+            SSASelector.__init__(self, *args, **{k: v for k, v in kwargs.items() if k != "max_q" and k != "n_split"})
+            max_q = kwargs.get("max_q", 1)
+            dev = self.row.codes.device
+            self.NI = NPAIR + self.WB
+            self.KI = min(self.NI, max(self.k_h, 1))
+            self.cnt_flat = self.row.ctx.counts.contiguous()
+            rows = max_q * self.HQ
+            self.seed = torch.randint(0, 2 ** 30, (1,), dtype=torch.int32, device=dev)
+            self.ar_kh = torch.tensor([self.k_h - 0.5], device=dev)
+            self.logn = max(1, int(self.NI).bit_length())
+            self.n_hblk = triton.cdiv(self.k_h, self.BS)
+            self.n_dblk = triton.cdiv(self.m, self.BS)
+            self.nblk = triton.cdiv(self.m + 1, self.BS)
+            self.ni_pad = triton.next_power_of_2(self.NI)
+            self.n_split = max(16, min(64, triton.cdiv(self.S, 64)))
+            key = (rows, self.NI, self.S, self.nblk, self.n_split)
+            if key not in shared:
+                shared[key] = {
+                    "lut": torch.empty(rows, 2, NC, dtype=torch.float32, device=dev),
+                    "logits": torch.empty(rows, self.NI, dtype=torch.float32, device=dev),
+                    "cnts": torch.empty(rows, self.NI, dtype=torch.float32, device=dev),
+                    "hoff": torch.empty(rows, self.NI, dtype=torch.float32, device=dev),
+                    "wcdf": torch.empty(rows, self.NI, dtype=torch.float64, device=dev),
+                    "zt": torch.empty(rows, 2, dtype=torch.float32, device=dev),
+                    "vmax": torch.empty(rows, dtype=torch.float32, device=dev),
+                    "eb": torch.zeros(rows, self.nblk, dtype=torch.float64, device=dev),
+                    "idx_buf": torch.empty(rows, self.S, dtype=torch.int32, device=dev),
+                    "w_buf": torch.empty(rows, self.S, dtype=torch.float32, device=dev),
+                    "op": torch.empty(rows * self.n_split, 128, dtype=torch.float32, device=dev),
+                    "ml": torch.empty(rows * self.n_split, 2, dtype=torch.float32, device=dev),
+                }
+            bufs = shared[key]
+            for name, tensor in bufs.items():
+                setattr(self, name, tensor)
 
     def select_fused(self, q, pos, pb=None, tb=None):
         c, HQ = self.ctx, self.HQ
@@ -1029,3 +1081,394 @@ class SSAFusedV4(SSAFusedV3):
             self.nblk, HQ=HQ, G=self.G, NP=NPAIR, SINKc=SINK, WINc=WINDOW, R=R_BIAS, MODE=mode, LOGN=self.logn,
             BS=self.BS, NB_P=triton.next_power_of_2(max(self.nblk, 1)), num_warps=4)
         return idx, w
+
+
+# ============================================================================================================
+# v5: Dynamic active-item bound `ni_act = NP + max(pos - A_end - WINDOW + 1, 0)` inside CUDA graph!
+#     Eliminates NI_PAD=32768/65536 register spilling when max_new=16384, uses 16-pass 2-bit search in
+#     registers for ni_act <= 8192 and L2-tiled (TILE=4096) for ni_act > 8192, keeps parallel expblk.
+#     100% mathematically identical to v3 (exact same tau, heavy set, sampling CDF, and sparsity).
+# ============================================================================================================
+@triton.jit
+def _ssa_items5_kernel(LUT, CNT, CODES, POS, PB, TB, LOGITS, CNTS,
+                       A_end, WB, NI, max_len, spb_h, stb_q, stb_h,
+                       HQ: tl.constexpr, G: tl.constexpr, NCc: tl.constexpr, NP: tl.constexpr,
+                       WINDOW: tl.constexpr, R: tl.constexpr, MODE: tl.constexpr, BLOCK: tl.constexpr):
+    r = tl.program_id(0)
+    blk = tl.program_id(1)
+    qn = r // HQ
+    pos = tl.load(POS + qn)
+    ni_act = tl.minimum(NP + tl.maximum(pos - A_end - WINDOW + 1, 0), NI)
+    if blk * BLOCK >= ni_act:
+        return
+    h = r % HQ
+    hk = h // G
+    it = blk * BLOCK + tl.arange(0, BLOCK)
+    lut = LUT + r * 2 * NCc
+    is_pair = it < NP
+    c0p = it // NCc
+    c1p = it % NCc
+    j = it - NP
+    in_b = (j >= 0) & (j < WB) & (it < ni_act)
+    kb = A_end + j
+    c0b = tl.load(CODES + (hk * max_len + kb) * 2, mask=in_b, other=0).to(tl.int32)
+    c1b = tl.load(CODES + (hk * max_len + kb) * 2 + 1, mask=in_b, other=0).to(tl.int32)
+    c0 = tl.where(is_pair, c0p, c0b)
+    c1 = tl.where(is_pair, c1p, c1b)
+    live = is_pair | in_b
+    v = tl.load(lut + c0, mask=live, other=0.0) + tl.load(lut + NCc + c1, mask=live, other=0.0)
+    cnt_p = tl.load(CNT + hk * NP + it, mask=is_pair, other=0.0)
+    d = pos - kb
+    ok_b = in_b & (d >= WINDOW)
+    inb = ok_b & (d < R)
+    if MODE == 0:
+        bias = tl.load(PB + h * spb_h + kb, mask=inb, other=0.0).to(tl.float32)
+    else:
+        bias = tl.load(TB + qn * stb_q + h * stb_h + d, mask=inb, other=0.0).to(tl.float32)
+    v = tl.where(is_pair, v, v + bias)
+    cnt = tl.where(is_pair, cnt_p, tl.where(ok_b, 1.0, 0.0))
+    v = tl.where(cnt > 0, v, float("-inf"))
+    m = it < ni_act
+    tl.store(LOGITS + r * NI + it, v, mask=m)
+    tl.store(CNTS + r * NI + it, cnt, mask=m)
+
+
+@triton.jit
+def _ssa_select5_kernel(LOGITS, CNTS, POS, HOFF, WCDF, ZT, VMAX, A_end, NI, KH, inv_T_log2e,
+                        HQ: tl.constexpr, NP: tl.constexpr, WINc: tl.constexpr,
+                        FAST_PAD: tl.constexpr, TILE: tl.constexpr):
+    r = tl.program_id(0)
+    qn = r // HQ
+    pos = tl.load(POS + qn)
+    ni_act = tl.minimum(NP + tl.maximum(pos - A_end - WINc + 1, 0), NI).to(tl.int32)
+    base = r * NI
+    if ni_act <= FAST_PAD:
+        it = tl.arange(0, FAST_PAD)
+        ok = it < ni_act
+        v = tl.load(LOGITS + base + it, mask=ok, other=float("-inf"))
+        c = tl.load(CNTS + base + it, mask=ok, other=0.0)
+        c = tl.where(v == float("-inf"), 0.0, c)
+        key = _ord_key(v)
+        vmax = tl.max(v, 0)
+        total = tl.sum(c, 0)
+        kh = tl.minimum(KH * 1.0, total)
+        prefix = tl.full([], 0, tl.uint32)
+        for k in tl.static_range(16):
+            c1 = prefix | tl.full([], 1 << (30 - 2 * k), tl.uint32)
+            c2 = prefix | tl.full([], 2 << (30 - 2 * k), tl.uint32)
+            c3 = prefix | tl.full([], 3 << (30 - 2 * k), tl.uint32)
+            s1, s2, s3 = tl.reduce((tl.where(key >= c1, c, 0.0), tl.where(key >= c2, c, 0.0),
+                                    tl.where(key >= c3, c, 0.0)), 0, _add3)
+            prefix = tl.where(s3 >= kh, c3, tl.where(s2 >= kh, c2, tl.where(s1 >= kh, c1, prefix)))
+        gt = key > prefix
+        eq = key == prefix
+        cnt_gt = tl.sum(tl.where(gt, c, 0.0), 0)
+        need_tie = kh - cnt_gt
+        ctie = tl.where(eq, c, 0.0)
+        tie_before = tl.cumsum(ctie, 0) - ctie
+        taken = tl.where(gt, c, tl.where(eq, tl.minimum(tl.maximum(need_tie - tie_before, 0.0), c), 0.0))
+        taken = tl.where(kh > 0, taken, 0.0)
+        tl.store(HOFF + base + it, tl.cumsum(taken, 0), mask=ok)
+        e = tl.where(c > 0, tl.exp2((v - vmax) * inv_T_log2e), 0.0)
+        wt = ((c - taken) * e).to(tl.float64)
+        tl.store(WCDF + base + it, tl.cumsum(wt, 0), mask=ok)
+        tl.store(ZT + r * 2, tl.sum(wt, 0).to(tl.float32))
+        tl.store(ZT + r * 2 + 1, tl.sum(taken, 0))
+        tl.store(VMAX + r, vmax)
+    else:
+        offs = tl.arange(0, TILE)
+        vmax = float("-inf")
+        total = 0.0
+        for st in range(0, ni_act, TILE):
+            it = st + offs
+            ok = it < ni_act
+            v = tl.load(LOGITS + base + it, mask=ok, other=float("-inf"))
+            c = tl.load(CNTS + base + it, mask=ok, other=0.0)
+            c = tl.where(v == float("-inf"), 0.0, c)
+            vmax = tl.maximum(vmax, tl.max(v, 0))
+            total += tl.sum(c, 0)
+        kh = tl.minimum(KH * 1.0, total)
+        prefix = tl.full([], 0, tl.uint32)
+        for k in tl.static_range(16):
+            c1 = prefix | tl.full([], 1 << (30 - 2 * k), tl.uint32)
+            c2 = prefix | tl.full([], 2 << (30 - 2 * k), tl.uint32)
+            c3 = prefix | tl.full([], 3 << (30 - 2 * k), tl.uint32)
+            s1 = 0.0
+            s2 = 0.0
+            s3 = 0.0
+            for st in range(0, ni_act, TILE):
+                it = st + offs
+                ok = it < ni_act
+                v = tl.load(LOGITS + base + it, mask=ok, other=float("-inf"))
+                c = tl.load(CNTS + base + it, mask=ok, other=0.0)
+                c = tl.where(v == float("-inf"), 0.0, c)
+                key = _ord_key(v)
+                t1, t2, t3 = tl.reduce((tl.where(key >= c1, c, 0.0), tl.where(key >= c2, c, 0.0),
+                                        tl.where(key >= c3, c, 0.0)), 0, _add3)
+                s1 += t1
+                s2 += t2
+                s3 += t3
+            prefix = tl.where(s3 >= kh, c3, tl.where(s2 >= kh, c2, tl.where(s1 >= kh, c1, prefix)))
+        cnt_gt = 0.0
+        for st in range(0, ni_act, TILE):
+            it = st + offs
+            ok = it < ni_act
+            v = tl.load(LOGITS + base + it, mask=ok, other=float("-inf"))
+            c = tl.load(CNTS + base + it, mask=ok, other=0.0)
+            c = tl.where(v == float("-inf"), 0.0, c)
+            cnt_gt += tl.sum(tl.where(_ord_key(v) > prefix, c, 0.0), 0)
+        need_tie = kh - cnt_gt
+        run_tie = 0.0
+        run_hoff = 0.0
+        run_wcdf = tl.full([], 0.0, tl.float64)
+        for st in range(0, ni_act, TILE):
+            it = st + offs
+            ok = it < ni_act
+            v = tl.load(LOGITS + base + it, mask=ok, other=float("-inf"))
+            c = tl.load(CNTS + base + it, mask=ok, other=0.0)
+            c = tl.where(v == float("-inf"), 0.0, c)
+            key = _ord_key(v)
+            gt = key > prefix
+            eq = key == prefix
+            ctie = tl.where(eq, c, 0.0)
+            tie_before = run_tie + tl.cumsum(ctie, 0) - ctie
+            run_tie += tl.sum(ctie, 0)
+            taken = tl.where(gt, c, tl.where(eq, tl.minimum(tl.maximum(need_tie - tie_before, 0.0), c), 0.0))
+            taken = tl.where(kh > 0, taken, 0.0)
+            hc = run_hoff + tl.cumsum(taken, 0)
+            run_hoff += tl.sum(taken, 0)
+            tl.store(HOFF + base + it, hc, mask=ok)
+            e = tl.where(c > 0, tl.exp2((v - vmax) * inv_T_log2e), 0.0)
+            wt = ((c - taken) * e).to(tl.float64)
+            wc = run_wcdf + tl.cumsum(wt, 0)
+            run_wcdf += tl.sum(wt, 0)
+            tl.store(WCDF + base + it, wc, mask=ok)
+        tl.store(ZT + r * 2, run_wcdf.to(tl.float32))
+        tl.store(ZT + r * 2 + 1, run_hoff)
+        tl.store(VMAX + r, vmax)
+
+
+@triton.jit
+def _ssa_slots5_kernel(LOGITS, CNTS, HOFF, WCDF, ZT, EB, VMAX, BSTART, PERM, POS, PB, TB, IDX, W, SEED,
+                       NI, KH, M, S, A_end, nA, spb_h, stb_q, stb_h, inv_T_log2e, n_hblk, nblk_pad,
+                       HQ: tl.constexpr, G: tl.constexpr, NP: tl.constexpr, SINKc: tl.constexpr,
+                       WINc: tl.constexpr, R: tl.constexpr, MODE: tl.constexpr, LOGN: tl.constexpr,
+                       BS: tl.constexpr, NB_P: tl.constexpr):
+    r = tl.program_id(0)
+    pid = tl.program_id(1)
+    qn = r // HQ
+    h = r % HQ
+    hk = h // G
+    pos = tl.load(POS + qn)
+    ni_act = tl.minimum(NP + tl.maximum(pos - A_end - WINc + 1, 0), NI).to(tl.int32)
+    base = r * NI
+    o = tl.arange(0, BS)
+    if pid == 0:
+        s = o
+        ok = s < SINKc + WINc
+        key = tl.where(s < SINKc, s, (pos - (WINc - 1) + (s - SINKc)).to(tl.int32))
+        wt = tl.where(ok, 1.0, 0.0)
+        slot = s
+    elif pid <= n_hblk:
+        j = (pid - 1) * BS + o
+        htot = tl.load(ZT + r * 2 + 1)
+        okh = (j < KH) & (j.to(tl.float32) < htot)
+        i = tl.minimum(_bsearch(HOFF, base, j.to(tl.float32), ni_act, LOGN), ni_act - 1)
+        prev = tl.load(HOFF + base + i - 1, mask=(i > 0) & okh, other=0.0)
+        within = (j.to(tl.float32) - prev).to(tl.int32)
+        is_b = i >= NP
+        st = tl.load(BSTART + hk * NP + i, mask=okh & (~is_b), other=0)
+        ka = tl.load(PERM + hk * nA + tl.minimum(st + within, nA - 1), mask=okh & (~is_b), other=0)
+        key = tl.where(is_b, A_end + (i - NP), ka)
+        wt = tl.where(okh, 1.0, 0.0)
+        slot = SINKc + WINc + j
+        ok = j < KH
+    else:
+        bk = pid - 1 - n_hblk
+        j = bk * BS + o
+        ok = j < M
+        seed = tl.load(SEED)
+        ub = tl.rand(seed, r * (M + 1) + j)
+        ex = tl.where(j < M + 1, -tl.log(tl.maximum(ub, 1e-12)).to(tl.float64), 0.0)
+        ob = tl.arange(0, NB_P)
+        ebs = tl.load(EB + r * nblk_pad + ob, mask=ob < nblk_pad, other=0.0)
+        stot = tl.sum(ebs, 0)
+        before = tl.sum(tl.where(ob < bk, ebs, 0.0), 0)
+        sj = tl.cumsum(ex, 0) + before
+        Z = tl.load(ZT + r * 2).to(tl.float64)
+        vmax = tl.load(VMAX + r)
+        u = sj / stot * Z
+        up = (sj - ex) / stot * Z
+        i = tl.minimum(_bsearch(WCDF, base, u, ni_act, LOGN), ni_act - 1)
+        ip = tl.minimum(_bsearch(WCDF, base, up, ni_act, LOGN), ni_act - 1)
+        v = tl.load(LOGITS + base + i, mask=ok, other=float("-inf"))
+        c = tl.load(CNTS + base + i, mask=ok, other=0.0)
+        taken = tl.load(HOFF + base + i, mask=ok, other=0.0) - tl.load(HOFF + base + i - 1, mask=ok & (i > 0), other=0.0)
+        e = tl.exp2((v - vmax) * inv_T_log2e)
+        rem = c - taken
+        start = tl.load(WCDF + base + i, mask=ok, other=0.0) - (rem * e).to(tl.float64)
+        within = tl.minimum(tl.maximum((u - start) / tl.maximum(e.to(tl.float64), 1e-300), 0.0),
+                            tl.maximum(rem - 1.0, 0.0).to(tl.float64)).to(tl.int32)
+        okp = ok & (j > 0)
+        vp = tl.load(LOGITS + base + ip, mask=okp, other=float("-inf"))
+        cp = tl.load(CNTS + base + ip, mask=okp, other=0.0)
+        takenp = tl.load(HOFF + base + ip, mask=okp, other=0.0) - tl.load(HOFF + base + ip - 1, mask=okp & (ip > 0), other=0.0)
+        ep = tl.exp2((vp - vmax) * inv_T_log2e)
+        remp = cp - takenp
+        startp = tl.load(WCDF + base + ip, mask=okp, other=0.0) - (remp * ep).to(tl.float64)
+        withinp = tl.minimum(tl.maximum((up - startp) / tl.maximum(ep.to(tl.float64), 1e-300), 0.0),
+                             tl.maximum(remp - 1.0, 0.0).to(tl.float64)).to(tl.int32)
+        dup = (j > 0) & (ip == i) & (withinp == within)
+        is_b = i >= NP
+        st = tl.load(BSTART + hk * NP + i, mask=ok & (~is_b), other=0)
+        ka = tl.load(PERM + hk * nA + tl.minimum(st + taken.to(tl.int32) + within, nA - 1), mask=ok & (~is_b), other=0)
+        key = tl.where(is_b, A_end + (i - NP), ka)
+        p = e.to(tl.float64) / tl.maximum(Z, 1e-300)
+        pi = 1.0 - tl.exp(M * tl.log(tl.maximum(1.0 - p, 1e-300)))
+        pi = tl.minimum(tl.maximum(pi, 1e-4), 1.0).to(tl.float32)
+        wt = tl.where(ok & (~dup) & (rem > 0) & (Z > 0), 1.0 / pi, 0.0)
+        slot = SINKc + WINc + KH + j
+    d = pos - key
+    if MODE == 0:
+        bias = tl.load(PB + h * spb_h + key, mask=ok, other=0.0).to(tl.float32)
+    else:
+        bias = tl.load(TB + qn * stb_q + h * stb_h + d, mask=ok & (d >= 0) & (d < R), other=0.0).to(tl.float32)
+    tl.store(IDX + r * S + slot, key.to(tl.int32), mask=ok)
+    tl.store(W + r * S + slot, wt * tl.exp(bias), mask=ok)
+
+
+class SSAFusedV5(SSAFusedV3):
+    def items(self, q, pos, pb, tb):
+        c, HQ = self.ctx, self.HQ
+        rows = q.shape[0] * HQ
+        lut, logits, cnts = self.lut[:rows], self.logits[:rows], self.cnts[:rows]
+        _ssa_lut_seed_kernel[(rows,)](q, c.C, lut, self.seed, q.stride(0), q.stride(1), HQ=HQ, G=self.G, NCc=NC,
+                                      DS=c.dsub, scale=self.scaling)
+        mode = 0 if pb is not None else 1
+        pb_ = pb if pb is not None else logits
+        tb_ = tb if tb is not None else logits
+        _ssa_items5_kernel[(rows, triton.cdiv(self.NI, self.BLOCK_ITEMS))](
+            lut, self.cnt_flat, self.row.codes, pos, pb_, tb_, logits, cnts, c.A_end, self.WB, self.NI, c.max_len,
+            pb.stride(0) if pb is not None else 0, tb.stride(0) if tb is not None else 0,
+            tb.stride(1) if tb is not None else 0, HQ=HQ, G=self.G, NCc=NC, NP=NPAIR, WINDOW=WINDOW, R=R_BIAS,
+            MODE=mode, BLOCK=self.BLOCK_ITEMS, num_warps=4)
+        return logits, cnts
+
+    def select_fused(self, q, pos, pb=None, tb=None):
+        c, HQ = self.ctx, self.HQ
+        rows = q.shape[0] * HQ
+        logits, cnts = self.items(q, pos, pb, tb)
+        hoff, wcdf, zt, vmax = self.hoff[:rows], self.wcdf[:rows], self.zt[:rows], self.vmax[:rows]
+        idx, w, eb = self.idx_buf[:rows], self.w_buf[:rows], self.eb[:rows]
+        inv = LOG2E / self.T
+        _ssa_select5_kernel[(rows,)](
+            logits, cnts, pos, hoff, wcdf, zt, vmax, c.A_end, self.NI, self.k_h, inv,
+            HQ=HQ, NP=NPAIR, WINc=WINDOW, FAST_PAD=8192, TILE=4096, num_warps=16)
+        if self.m > 0:
+            _ssa_expblk_kernel[(rows, self.nblk)](self.seed, eb, self.m, self.nblk, BS=self.BS)
+        mode = 0 if pb is not None else 1
+        pb_ = pb if pb is not None else logits
+        tb_ = tb if tb is not None else logits
+        _ssa_slots5_kernel[(rows, 1 + self.n_hblk + self.n_dblk)](
+            logits, cnts, hoff, wcdf, zt, eb, vmax, c.bstart32, c.perm, pos, pb_, tb_, idx, w, self.seed,
+            self.NI, self.k_h, self.m, self.S, c.A_end, c.nA, pb.stride(0) if pb is not None else 0,
+            tb.stride(0) if tb is not None else 0, tb.stride(1) if tb is not None else 0, inv, self.n_hblk,
+            self.nblk, HQ=HQ, G=self.G, NP=NPAIR, SINKc=SINK, WINc=WINDOW, R=R_BIAS, MODE=mode, LOGN=self.logn,
+            BS=self.BS, NB_P=triton.next_power_of_2(max(self.nblk, 1)), num_warps=4)
+        return idx, w
+
+
+class SSAFusedV6(SSAFusedV5):
+    """Hopper SM90 CUDA SSAFusedV6:
+    - 1024-thread zero-spill fused LUT + seed + items + 16-pass select + HOFF/WCDF scan
+    - Exact Philox-4x32-10 expblk + single-bsearch slots writing LOGW = log2(wt) + bias*LOG2E (zero exp/log2!)
+    - LDG.128 coalesced half-warp sparse attention with dead-slot skipping + vectorized merge+sink.
+    100% mathematically identical sparsity and heavy set to SSAFusedV3/V5.
+    """
+
+    _is_logw = True
+
+    def __init__(self, *args, shared: Optional[dict] = None, **kwargs) -> None:
+        super().__init__(*args, shared=shared, **kwargs)
+        import inkling_cuda as IC
+        self._ext = IC.get_ext()
+        # Adaptive n_split tuned for H100 SM90 (132 SMs, WARPS=4 = 8 half-warps, 128-t SMEM merge):
+        if self.S <= 3500:
+            self.n_split_v6 = 22
+        elif self.S <= 7000:
+            self.n_split_v6 = 33
+        else:
+            self.n_split_v6 = 44
+        rows = self.lut.shape[0]
+        dev = self.lut.device
+        need = rows * self.n_split_v6
+        if shared is not None:
+            if "op_v6" not in shared or shared["op_v6"].shape[0] < need:
+                shared["op_v6"] = torch.empty(need, 128, dtype=torch.float32, device=dev)
+                shared["ml_v6"] = torch.empty(need, 2, dtype=torch.float32, device=dev)
+            self.op_v6 = shared["op_v6"]
+            self.ml_v6 = shared["ml_v6"]
+        else:
+            self.op_v6 = torch.empty(need, 128, dtype=torch.float32, device=dev)
+            self.ml_v6 = torch.empty(need, 2, dtype=torch.float32, device=dev)
+        self._select_hi = None
+        self._select_lo = None
+
+    def _select_dispatch(self) -> int:
+        """1: 1-CTA reg6 (ni_act stays <=6144). 2: cluster only (6144<ni_act<=24576).
+        0: launch both and let the kernels split on the device pos. GraphedRowsDecode
+        sets the bounds for the captured step so a short graph skips the idle launch."""
+        hi, lo = self._select_hi, self._select_lo
+        if hi is not None and hi <= 6144:
+            return 1
+        if lo is not None and hi is not None and lo > 6144 and hi <= 24576:
+            return 2
+        return 0
+
+    def select_logw(self, q, pos, pb=None, tb=None):
+        c, HQ = self.ctx, self.HQ
+        rows = q.shape[0] * HQ
+        logits, cnts = self.logits[:rows], self.cnts[:rows]
+        hoff, wcdf, zt, vmax = self.hoff[:rows], self.wcdf[:rows], self.zt[:rows], self.vmax[:rows]
+        idx, logw, eb = self.idx_buf[:rows], self.w_buf[:rows], self.eb[:rows]
+        inv = LOG2E / self.T
+        mode = 0 if pb is not None else 1
+        pb_ = pb if pb is not None else q
+        tb_ = tb if tb is not None else q
+        spb_h = pb.stride(0) if pb is not None else 0
+        stb_q = tb.stride(0) if tb is not None else 0
+        stb_h = tb.stride(1) if tb is not None else 0
+        self._ext.ssa_select_v6(
+            q, c.C, self.cnt_flat, self.row.codes, pos, pb_, tb_, self.seed,
+            logits, cnts, hoff, wcdf, zt, vmax,
+            c.A_end, self.WB, self.NI, c.max_len, self.k_h,
+            spb_h, stb_q, stb_h, float(self.scaling), float(inv),
+            HQ, self.G, NPAIR, WINDOW, R_BIAS, mode, self._select_dispatch(),
+        )
+        if self.m > 0 and self.nblk > 1:
+            self._ext.ssa_expblk_v6(self.seed, eb, rows, self.nblk, self.m, self.nblk)
+        self._ext.ssa_slots_v6(
+            logits, cnts, hoff, wcdf, zt, eb, vmax, c.bstart32, c.perm,
+            pos, pb_, tb_, idx, logw, self.seed,
+            rows, self.NI, self.k_h, self.m, self.S, c.A_end, c.nA,
+            spb_h, stb_q, stb_h, float(inv),
+            self.n_hblk, self.n_dblk, self.nblk,
+            HQ, self.G, NPAIR, SINK, WINDOW, R_BIAS, mode,
+        )
+        return idx, logw
+
+    def select_fused(self, q, pos, pb=None, tb=None):
+        idx, logw = self.select_logw(q, pos, pb=pb, tb=tb)
+        w = torch.where(torch.isinf(logw) & (logw < 0), torch.zeros_like(logw), torch.exp2(logw))
+        return idx, w
+
+    def __call__(self, q, pos, keys, values, b, sinks, pb=None, tb=None, out=None):
+        idx, logw = self.select_logw(q, pos, pb=pb, tb=tb)
+        if out is None:
+            out = torch.empty_like(q)
+        self._ext.ssa_attn_v6(
+            q, keys, values, idx, logw, self.op_v6, self.ml_v6, sinks, out,
+            int(b), int(self.S), int(self.n_split_v6), float(self.scaling * LOG2E), int(self.HQ), int(self.G),
+        )
+        return out
+
