@@ -36,24 +36,39 @@ class ConfigSearchManager:
     sparse attention configurations for given model/task combinations.
     """
     
-    def __init__(self, optimal_configs_dir: str, 
-    force_search: bool, 
-    generation_kwargs: Dict[str, any], 
+    def __init__(self, optimal_configs_dir: str,
+    force_search: bool,
+    generation_kwargs: Dict[str, any],
     request_kwargs: Dict[str, any],
-    ray_results_dir: str) -> None:
+    ray_results_dir: str,
+    run_name: Optional[str] = None,
+    group_subdir: Optional[str] = None) -> None:
         """Initialize the search manager with configuration.
-        
+
         Args:
-            base_config: Dictionary containing search configuration including:
-                - optimal_configs_dir: Directory to save optimal configs
-                - force_search: Whether to force re-search even if configs exist
+            optimal_configs_dir: Base directory to save optimal configs
+            force_search: Whether to force re-search even if configs exist
+            generation_kwargs: Generation parameters for search trials
+            request_kwargs: Request parameters for search trials
+            ray_results_dir: Directory for Ray Tune results
+            run_name: Optional shared run folder name (e.g. ``"run_20261206_090000"``)
+                so multiple model groups share a single run directory.
+            group_subdir: Optional subdirectory under the run folder for a model
+                size group (e.g. ``"small"``, ``"large"``).
         """
-        # Add timestamp to the results directory
-        if USE_TIMESTAMP_FOR_RESULTS_DIR:
-            timestamp: str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        else:
-            timestamp: str = "default"
-        self.results_dir: str = os.path.join(optimal_configs_dir, f"run_{timestamp}")
+        if run_name is None:
+            if USE_TIMESTAMP_FOR_RESULTS_DIR:
+                timestamp: str = datetime.now().strftime("%Y%m%d_%H%M%S")
+            else:
+                timestamp = "default"
+            run_name = f"run_{timestamp}"
+
+        self.run_root_dir: str = os.path.join(optimal_configs_dir, run_name)
+        self.results_dir: str = (
+            os.path.join(self.run_root_dir, group_subdir)
+            if group_subdir
+            else self.run_root_dir
+        )
         os.makedirs(self.results_dir, exist_ok=True)
 
         self.force_search: bool = force_search
@@ -61,15 +76,16 @@ class ConfigSearchManager:
         self.request_kwargs: Dict[str, any] = request_kwargs
         self.ray_results_dir: Path = ray_results_dir
         print(f"Saving optimal configs to: {self.results_dir}")
-        
+
     def search_optimal_config(
-        self, 
-        model: str, 
-        task: str, 
-        masker_name: str, 
+        self,
+        model: str,
+        task: str,
+        masker_name: str,
         masker_classes: Optional[List],
         full_sparse_config: Optional[ResearchAttentionConfig] = None,
-        actors_per_gpu: int = 1
+        actors_per_gpu: int = 1,
+        gpus_per_actor: int = 1,
     ) -> OptimalConfig:
         """Search for optimal hyperparameters for a single combination.
         
@@ -126,11 +142,14 @@ class ConfigSearchManager:
                     print(f"     - {param}: {space_obj}")
             
             # Create objective function
+            use_device_map_auto: bool = gpus_per_actor > 1
+
             def objective(trial_config: Dict[str, any]) -> Dict[str, float]:
                 runner: BenchmarkHelper = BenchmarkHelper(
                     base_result_dir=self.results_dir,
                     generation_kwargs=self.generation_kwargs,
-                    request_kwargs=self.request_kwargs
+                    request_kwargs=self.request_kwargs,
+                    use_device_map_auto=use_device_map_auto,
                 )
                 attention_config = optimizer.create_config_from_params(trial_config)
                 score: float
@@ -138,28 +157,18 @@ class ConfigSearchManager:
                 error: float
                 score, density, error = runner(attention_config, task, model)
                 return {"combined_score": score, "density": density, "error": error}
-            
-            # # ### run a sample objective to ensure there are no errors
-            # print("="*10, "Running a short test objective to ensure there are no errors", flush=True)
-            # sample_config: Dict[str, float] = {
-            #     "AdaptiveSamplingMaskerConfig_base_rate_sampling": 0.1,
-            #     "AdaptiveSamplingMaskerConfig_epsilon": 0.25,
-            #     "AdaptiveSamplingMaskerConfig_delta": 0.25
-            # }
-            # result: Dict[str, float] = objective(sample_config)
-            # print("="*10, "Successfully ran a short test objective", flush=True)
-            # print(sample_config)
-            # print(result)
-            # print("="*100, flush=True)
-            
+
             # Run Ray Tune
+            gpu_per_trial: float = (
+                float(gpus_per_actor) if gpus_per_actor > 1 else 1.0 / actors_per_gpu
+            )
             sanitized_name: str = f"{model}_{task}_{masker_name}".replace("/", "_")
             analysis = tune.run(
                 objective,
                 config=search_space,
                 metric="combined_score",
                 mode="min",
-                resources_per_trial={"CPU": 1, "GPU": 1.0 / actors_per_gpu},
+                resources_per_trial={"CPU": 1, "GPU": gpu_per_trial},
                 storage_path=self.ray_results_dir,
                 name=sanitized_name,
                 verbose=1,  # Show Ray Tune progress

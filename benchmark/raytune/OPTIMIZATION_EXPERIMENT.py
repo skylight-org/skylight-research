@@ -5,7 +5,7 @@ Modify this file to change search behavior without editing the main script.
 """
 
 import os
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 # Model configurations
 # Weight files are loaded from SPARSE_ATTENTION_WEIGHTS_DIR environment variable
@@ -121,3 +121,27 @@ DRY_RUN: bool = False
 USE_TIMESTAMP_FOR_RESULTS_DIR: bool = False
 FORCE_SEARCH: bool = False # Force re-run of search even if configs exist
 
+# Sequential benchmark suite grouping (Issue #78):
+# When SPLIT_CONFIGS_BY_GROUP is True, run_optimize_configs.py writes configs into
+# per-group subdirectories under the shared run directory (e.g.,
+# <OPTIMAL_CONFIGS_DIR>/run_<timestamp>/small, .../large) along with
+# suite_manifest.json and per-group group_meta.json files. run_config_dir.py then
+# processes each group sequentially, tearing down actors between groups to avoid OOMs.
+SPLIT_CONFIGS_BY_GROUP: bool = False
+MODEL_GROUPS: Dict[str, Dict[str, Any]] = {
+    "small": {
+        "models": ["llama3.2-1b", "llama3.2-3b", "qwen3-4b"],
+        "actors_per_gpu": 2,
+        "gpus_per_actor": 1,
+    },
+    "medium": {
+        "models": ["llama3.1-8b", "deepseek", "mistral"],
+        "actors_per_gpu": 1,
+        "gpus_per_actor": 1,
+    },
+    "large": {
+        "models": ["qwen3-30b-moe"],
+        "actors_per_gpu": 1,
+        "gpus_per_actor": 2,
+    },
+}
