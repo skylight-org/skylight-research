@@ -34,6 +34,24 @@ python3 benchmark/raytune/run_config_dir.py \
   --benchmark-results-dir ./bench_results/
 ```
 
+- **Sequential execution for large multi-size model suites**
+
+  When benchmarking across a wide range of model sizes (e.g., 0.5B–72B), set `SPLIT_CONFIGS_BY_GROUP = True` and configure `MODEL_GROUPS` (with per-group `actors_per_gpu` / `gpus_per_actor`) in `benchmark/raytune/OPTIMIZATION_EXPERIMENT.py`. Running `run_optimize_configs.py` writes each group into its own subdirectory under `<OPTIMAL_CONFIGS_DIR>/run_<timestamp>/` (`small/`, `medium/`, `large/`) along with `suite_manifest.json` and `group_meta.json`.
+
+  Point `run_config_dir.py` at the parent run directory (or a comma-separated list of directories) to process each group sequentially, automatically enabling `device_map="auto"` when `gpus_per_actor > 1` and tearing down Ray actors and GPU memory between groups:
+
+```bash
+# Auto-discovers and runs groups in suite_manifest.json order (small -> medium -> large)
+python3 benchmark/raytune/run_config_dir.py \
+  --configs-dir /path/to/optimal_configs/run_default \
+  --benchmark-results-dir ./bench_results/
+
+# Or pass explicit directories in order
+python3 benchmark/raytune/run_config_dir.py \
+  --configs-dir "/path/to/small,/path/to/large" \
+  --benchmark-results-dir ./bench_results/
+```
+
 ### 2. Implementation of optimization
 
 - **Config builders**: For each sparse attention method, a config builder constructs a `ResearchAttentionConfig` (masker stack, defaults, and metadata) for a given model/task/objective.

@@ -35,21 +35,25 @@ class BenchmarkHelper:
     def __init__(self, 
             base_result_dir: Path,
             generation_kwargs: Dict[str, any],
-            request_kwargs: Dict[str, any]) -> None:
+            request_kwargs: Dict[str, any],
+            use_device_map_auto: bool = False) -> None:
         """Initialize the benchmark helper with configuration.
         
         Args:
-            config: Dictionary containing benchmark configuration including:
-                - search_result_dir: Base directory for search results
-                - search_max_new_tokens: Maximum new tokens for generation
-                - search_max_context_length: Maximum context length
-                - search_max_requests: Maximum requests per trial
-                - objective_function: Name of objective function to use
+            base_result_dir: Directory for search results
+            generation_kwargs: Generation parameters for search trials
+            request_kwargs: Request parameters for search trials
+            use_device_map_auto: When True (e.g., multi-GPU trials for large models),
+                sets ``device_map="auto"`` so HuggingFace shards the model across all
+                GPUs visible to the trial.
         """
         self.base_result_dir: Path = base_result_dir
+        model_kwargs: Dict[str, any] = {"torch_dtype": torch.bfloat16}
+        if use_device_map_auto:
+            model_kwargs["device_map"] = "auto"
         self.adapter_config: AdapterConfig = AdapterConfig(
             adapter_name="huggingface",
-            model_kwargs={"torch_dtype": torch.bfloat16},
+            model_kwargs=model_kwargs,
             tokenizer_kwargs={"padding_side": "left"},
         )
         self.generation_kwargs: Dict[str, any] = generation_kwargs
@@ -149,7 +153,18 @@ class BenchmarkHelper:
             logging.error(f"Benchmark failed: {e}")
             import traceback
             traceback.print_exc()
-            
+        finally:
+            from sparse_attention_hub.adapters.model_servers.huggingface import (
+                ModelServerHF,
+            )
+
+            if ModelServerHF._instance is not None:
+                ModelServerHF._instance.release_memory_and_clean_all(force_delete=True)
+            if torch.cuda.is_available():
+                for dev_idx in range(torch.cuda.device_count()):
+                    with torch.cuda.device(dev_idx):
+                        torch.cuda.empty_cache()
+
         return 5.0, 1.0, 1.0  # Penalty score, worst-case density, and worst-case error
     
     def _extract_micro_metrics(self, result_dir: Path) -> Dict[str, float]:
