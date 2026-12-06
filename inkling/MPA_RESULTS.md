@@ -208,8 +208,10 @@ against an 11 s prefill. The subsampled fit costs about 5–10% more operator er
 ## 4. Caveats and next steps
 
 - **LongBench used the reference, timing used synthetic summaries.** The LongBench rows ran the PyTorch reference,
-  with k-means without the 128-key split. The kernels were validated against that reference separately (§2c) and
-  are not yet wired into the row harness. Decode timing used synthetic summaries with forced opening patterns,
+  with k-means without the 128-key split. The kernels were validated against that reference separately (§2c).
+  Since 2026-12-06 they are wired into the reasoning harness (`mpa_gen.py`, `dense_lb2_modal.py --method mpa0.01`):
+  clusters from the real prefilled cache, question through the reference, every generated token through the kernels
+  in the CUDA graph. Smoke-tested on 2 short prompts; no accuracy run yet. Decode timing used synthetic summaries with forced opening patterns,
   because the harness uses a fake cache. The real opened fraction depends on the prompt: 3.1% on average at τ=0.01,
   2.3% on long documents, 4.3% on short ones. A real 1M-token decode with real summaries has not been run.
 - **Long generations.** Generated tokens join the exact band, so the band grows by one key per token. For long

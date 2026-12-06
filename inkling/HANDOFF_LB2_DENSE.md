@@ -9,8 +9,10 @@ Goal: score dense Inkling 2 Mini on LongBench v2 exactly the way the benchmark's
 the model card's 66.9%. Only then compare sparse attention (SSA, PQCache, MPA) under the same protocol.
 
 Status:
-- The harness reproduces the official protocol except one piece: the 16K thinking budget does not yet force an
-  answer (section 5).
+- The harness follows the official protocol, including the 16K thinking budget: since 2026-12-06 it forces the
+  answer at 16,384 thinking tokens (section 5). The 199 results below predate that and need a rerun of the capped
+  questions.
+- The same harness runs SSA, PQCache and MPA (`--method ssa|pqc|mpa0.01`); see `RUN_ON_H100.md`.
 - 199 of 503 questions are done: **37.7%**. 88 of them hit the 16K cap without answering and scored 0. The 111
   that answered score 67.6%, but they are the easier, shorter ones.
 - The Modal account is nearly out of December credit ($25.94 of $30). No more GPU work there until 2027-01-01.
@@ -98,7 +100,7 @@ Official run by length: short 50.0 (70), medium 36.0 (86), long 20.9 (43); easy 
 
 ## 5. What is left, in order
 
-1. **Force the answer at the thinking budget.** This is what "16K thinking budget" means for Qwen3. When a
+1. **Force the answer at the thinking budget (done, 2026-12-06: `_generate` in `dense_lb2_modal.py`).** This is what "16K thinking budget" means for Qwen3. When a
    question reaches 16,384 generated thinking tokens without EOS:
    - Append the tokens of `<|end_message|><|message_model|><|content_text|>` (the exact boundary the model
      itself emits between thinking and answer).
